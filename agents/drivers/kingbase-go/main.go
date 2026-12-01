@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -420,6 +421,14 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 		return result, false, err
 	case "get_columns":
 		result, err := s.getColumns(stringParam(params, "schema"), stringParam(params, "table"))
+		if err != nil {
+			// Keep the capability error identifiable through the string-based metadata API.
+			var driverErr *gokb.Error
+			if errors.As(err, &driverErr) && driverErr.Code == "42703" &&
+				(isUndefinedColumn(err, "c.oid") || isUndefinedColumn(err, "rel.oid")) {
+				err = fmt.Errorf("KINGBASE_CATALOG_OID_UNAVAILABLE: %w", err)
+			}
+		}
 		return result, false, err
 	case "list_indexes":
 		result, err := s.listIndexes(stringParam(params, "schema"), stringParam(params, "table"))
@@ -475,7 +484,8 @@ func (s *server) dispatch(method string, params map[string]json.RawMessage) (any
 		result, err := s.fetchQueryPage(stringParam(params, "sessionId"), intParam(params, "pageSize"))
 		return result, false, err
 	case "close_query_session", "close_table_read_session":
-		return s.closeQuerySession(stringParam(params, "sessionId")), false, nil
+		closed, _ := s.closeQuerySession(stringParam(params, "sessionId"))
+		return closed, false, nil
 	case "execute_transaction":
 		result, err := s.executeTransaction(params)
 		return result, false, err
@@ -798,24 +808,17 @@ func (s *server) executeQuery(opts queryOptions) (result queryResult, resultErr 
 	start := time.Now()
 	sqlText := trimStatementSQL(opts.SQL)
 	if isQuerySQL(sqlText) {
-		rows, conn, cancel, messages, restore, err := s.queryRowsWithMessages(sqlText, opts.Schema, opts.TimeoutSecs)
-		if err != nil {
-			return queryResult{}, err
+		result, resultErr = s.executeReadQuery(opts, sqlText, start)
+		if resultErr != nil && s.manualConn == nil && isGokbProtocolDesync(resultErr) {
+			// gokb flags the physical connection as bad when Kingbase sends a
+			// response sequence it does not expect (`unexpected message 'C' in
+			// simple query execution`). database/sql will not hand that
+			// connection out again, and replaying an ordinary read on the
+			// replacement session is safe. This turns a one-off protocol
+			// desync into a harmless retry instead of a failed statement.
+			return s.executeReadQuery(opts, sqlText, start)
 		}
-		defer func() {
-			_ = rows.Close()
-			result.Messages = messages.drain()
-			restore()
-			s.releaseConn(conn)
-			s.endOperation(cancel)
-		}()
-		maxRows := opts.MaxRows
-		if maxRows <= 0 {
-			maxRows = defaultMaxRows
-		}
-		result, err = readRows(rows, maxRows)
-		result.ExecutionTimeMS = time.Since(start).Milliseconds()
-		return result, err
+		return result, resultErr
 	}
 	conn, ctx, cancel, err := s.operationConn(opts.Schema, opts.TimeoutSecs)
 	if err != nil {
@@ -839,6 +842,49 @@ func (s *server) executeQuery(opts queryOptions) (result queryResult, resultErr 
 	}
 	affected, _ := execResult.RowsAffected()
 	return queryResult{Columns: []string{}, ColumnTypes: []string{}, Rows: [][]any{}, AffectedRows: affected, ExecutionTimeMS: time.Since(start).Milliseconds()}, nil
+}
+
+// executeReadQuery runs one read-only statement and fully drains its result.
+func (s *server) executeReadQuery(opts queryOptions, sqlText string, start time.Time) (result queryResult, resultErr error) {
+	rows, conn, cancel, messages, restore, err := s.queryRowsWithMessages(sqlText, opts.Schema, opts.TimeoutSecs)
+	if err != nil {
+		return queryResult{}, err
+	}
+	defer func() {
+		// gokb surfaces errors raised after the first result set (e.g. a
+		// stored procedure that selects, then fails) only while draining
+		// the remaining protocol messages during Close, so the close error
+		// must replace an otherwise successful read.
+		if closeErr := rows.Close(); resultErr == nil && closeErr != nil {
+			resultErr = closeErr
+		}
+		result.Messages = messages.drain()
+		restore()
+		s.releaseConn(conn)
+		s.endOperation(cancel)
+	}()
+	maxRows := opts.MaxRows
+	if maxRows <= 0 {
+		maxRows = defaultMaxRows
+	}
+	result, err = readRows(rows, maxRows)
+	result.ExecutionTimeMS = time.Since(start).Milliseconds()
+	return result, err
+}
+
+// isGokbProtocolDesync reports whether gokb aborted the connection because
+// Kingbase sent a response sequence it does not expect. The driver marks the
+// physical connection bad, so a read-only statement can be replayed safely on
+// a replacement session.
+func isGokbProtocolDesync(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unexpected message") && strings.Contains(message, "simple query execution")
 }
 
 func (s *server) queryRows(sqlText string, schema string, timeoutSecs int) (*sql.Rows, *sql.Conn, context.CancelFunc, error) {
@@ -887,7 +933,7 @@ func (s *server) executeQueryPage(opts queryOptions, pageSize int) (queryPageRes
 	if err != nil {
 		return queryPageResult{}, err
 	}
-	columns, err := rows.Columns()
+	columns, err := advanceToResultSetColumns(rows)
 	if err != nil {
 		_ = rows.Close()
 		restore()
@@ -895,7 +941,6 @@ func (s *server) executeQueryPage(opts queryOptions, pageSize int) (queryPageRes
 		s.endOperation(cancel)
 		return queryPageResult{}, err
 	}
-	columns = nonNilStrings(columns)
 	maxRows := opts.MaxRows
 	if maxRows <= 0 {
 		maxRows = defaultMaxRows
@@ -917,10 +962,13 @@ func (s *server) executeQueryPage(opts queryOptions, pageSize int) (queryPageRes
 		s.sessions[id] = session
 		result.SessionID = &id
 	} else {
-		_ = rows.Close()
+		closeErr := rows.Close()
 		restore()
 		s.releaseConn(conn)
 		s.endOperation(cancel)
+		if closeErr != nil {
+			return queryPageResult{}, closeErr
+		}
 	}
 	return result, nil
 }
@@ -941,17 +989,21 @@ func (s *server) fetchQueryPage(id string, pageSize int) (queryPageResult, error
 	if result.HasMore {
 		result.SessionID = &id
 	} else {
-		s.closeQuerySession(id)
+		if _, closeErr := s.closeQuerySession(id); closeErr != nil {
+			return queryPageResult{}, closeErr
+		}
 	}
 	return result, nil
 }
 
-func (s *server) closeQuerySession(id string) bool {
+func (s *server) closeQuerySession(id string) (bool, error) {
 	session := s.sessions[id]
 	if session == nil {
-		return false
+		return false, nil
 	}
-	_ = session.rows.Close()
+	// Close drains the remaining protocol messages; errors raised after the
+	// rows already delivered (procedure selects, then fails) surface here.
+	closeErr := session.rows.Close()
 	if session.restoreMessages != nil {
 		session.restoreMessages()
 	}
@@ -962,7 +1014,7 @@ func (s *server) closeQuerySession(id string) bool {
 		s.endOperation(session.cancel)
 	}
 	delete(s.sessions, id)
-	return true
+	return true, closeErr
 }
 
 func (s *server) closeAllQuerySessions() {
@@ -993,6 +1045,9 @@ func readQuerySessionPage(session *querySession, pageSize int) (queryPageResult,
 	}
 	capacity := minInt(pageSize, session.remaining)
 	result := queryPageResult{Columns: session.columns, ColumnTypes: session.columnTypes, Rows: make([][]any, 0, capacity)}
+	if len(session.columns) == 0 {
+		return result, session.rows.Err()
+	}
 	for len(result.Rows) < pageSize && session.remaining > 0 {
 		if session.pending != nil {
 			result.Rows = append(result.Rows, session.pending)
@@ -1025,14 +1080,30 @@ func readQuerySessionPage(session *querySession, pageSize int) (queryPageResult,
 	return result, session.rows.Err()
 }
 
-func readRows(rows *sql.Rows, maxRows int) (queryResult, error) {
+func advanceToResultSetColumns(rows *sql.Rows) ([]string, error) {
 	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	for len(columns) == 0 && rows.NextResultSet() {
+		columns, err = rows.Columns()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nonNilStrings(columns), nil
+}
+
+func readRows(rows *sql.Rows, maxRows int) (queryResult, error) {
+	columns, err := advanceToResultSetColumns(rows)
 	if err != nil {
 		return queryResult{}, err
 	}
-	columns = nonNilStrings(columns)
 	columnTypes := columnTypeNames(rows)
 	result := queryResult{Columns: columns, ColumnTypes: columnTypes, Rows: make([][]any, 0, minInt(maxRows, 1024))}
+	if len(columns) == 0 {
+		return result, rows.Err()
+	}
 	for rows.Next() {
 		if len(result.Rows) >= maxRows {
 			result.Truncated = true
@@ -1863,6 +1934,14 @@ func normalizeValue(value any, columnTypeName string) any {
 	case nil:
 		return nil
 	case []byte:
+		// bit / bit varying 是位串，数据库自带工具和 DBX 内置驱动都按 `0`/`1`/`10101010`
+		// 展示。gokb 在文本协议下给出 `'0'`/`'1'` 文本，但 MySQL 兼容模式以及部分集群版本
+		// 会把位字段当裸字节返回，落到通用分支就成了 `$binary`（网格里表现为 `0x00`/`0x01`）。
+		if isKingbaseBitType(columnTypeName) {
+			if bits, ok := decodeKingbaseBitString(typed, kingbaseBitTypeWidth(columnTypeName)); ok {
+				return bits
+			}
+		}
 		if isTextBytes(typed) {
 			return string(typed)
 		}
@@ -1917,6 +1996,125 @@ func isKingbaseTimeOnlyType(columnTypeName string) bool {
 
 func normalizedKingbaseColumnType(columnTypeName string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(columnTypeName), " ", ""))
+}
+
+// isKingbaseBitType matches the type names a bit column can carry: the driver's
+// own name (`DatabaseTypeName` -> bit / varbit) as well as the catalog spelling
+// (`bit(1)`, `bit varying(8)`).
+func isKingbaseBitType(columnTypeName string) bool {
+	normalized := normalizedKingbaseColumnType(columnTypeName)
+	if strings.HasSuffix(normalized, "[]") {
+		// 位串数组的元素由 gokb 解成文本数组，不走这里的字节解码。
+		return false
+	}
+	switch normalized {
+	case "BIT", "VARBIT", "BITVARYING":
+		return true
+	}
+	return strings.HasPrefix(normalized, "BIT(") || strings.HasPrefix(normalized, "VARBIT(") || strings.HasPrefix(normalized, "BITVARYING(")
+}
+
+// kingbaseBitTypeWidth reads the declared width out of `bit(n)` / `varbit(n)`;
+// 0 means the type name carries no width.
+func kingbaseBitTypeWidth(columnTypeName string) int {
+	normalized := normalizedKingbaseColumnType(columnTypeName)
+	open := strings.IndexByte(normalized, '(')
+	if open < 0 || !strings.HasSuffix(normalized, ")") {
+		return 0
+	}
+	width, err := strconv.Atoi(normalized[open+1 : len(normalized)-1])
+	if err != nil || width < 0 {
+		return 0
+	}
+	return width
+}
+
+// decodeKingbaseBitString turns a bit column payload into its bit-string text and
+// mirrors DbxJdbcPlugin#bitStringFromPayload so the native agent and the JDBC path
+// render the same value for the same column:
+//
+//   - PostgreSQL binary payload (int32 bit length + packed bits) is expanded from the
+//     most significant bit of the first byte;
+//   - `'0'`/`'1'` text is what the text protocol already delivers, keep it verbatim;
+//   - anything else is a raw bit field (MySQL-compatible bit(1) -> 0x00/0x01), expanded
+//     right-aligned over the declared width, or the significant width when the catalog
+//     reported none.
+//
+// ok=false means the payload cannot be a value of that width; callers keep the
+// generic `$binary` encoding instead of silently truncating data.
+func decodeKingbaseBitString(raw []byte, declaredWidth int) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	if len(raw) >= 4 {
+		bitLen := int(int32(binary.BigEndian.Uint32(raw[:4])))
+		payload := raw[4:]
+		if bitLen >= 0 && len(payload) == (bitLen+7)/8 {
+			return expandKingbaseBitsMSB(payload, bitLen), true
+		}
+	}
+	// Mirror the JDBC rule (DbxJdbcPlugin#bitStringFromPayload): an ASCII '0'/'1'
+	// payload is text only when it matches the declared width; otherwise a raw
+	// MySQL-compat bit(n>1) value of 0x30/0x31 must expand LSB over the full width
+	// instead of rendering a single '0'/'1'.
+	if isKingbaseBitText(raw) && (declaredWidth <= 0 || len(raw) == declaredWidth) {
+		return string(raw), true
+	}
+	width := declaredWidth
+	if width <= 0 {
+		width = kingbaseSignificantBitWidth(raw)
+	}
+	if width > len(raw)*8 {
+		return "", false
+	}
+	return expandKingbaseBitsLSB(raw, width), true
+}
+
+// expandKingbaseBitsMSB reads the PostgreSQL binary bit layout: bit 0 is the most
+// significant bit of the first byte, trailing bits of the last byte are padding.
+func expandKingbaseBitsMSB(payload []byte, width int) string {
+	var bits strings.Builder
+	bits.Grow(width)
+	for index := 0; index < width; index++ {
+		bits.WriteByte('0' + ((payload[index/8] >> (7 - index%8)) & 1))
+	}
+	return bits.String()
+}
+
+// expandKingbaseBitsLSB reads a raw bit field the way MySQL stores it: bit 0 is the
+// least significant bit of the last byte (`0x01` for bit(1) is `1`, `0xaa` for
+// bit(8) is `10101010`).
+func expandKingbaseBitsLSB(payload []byte, width int) string {
+	var bits strings.Builder
+	bits.Grow(width)
+	for bit := width - 1; bit >= 0; bit-- {
+		bits.WriteByte('0' + ((payload[len(payload)-1-bit/8] >> (bit % 8)) & 1))
+	}
+	return bits.String()
+}
+
+func isKingbaseBitText(payload []byte) bool {
+	for _, char := range payload {
+		if char != '0' && char != '1' {
+			return false
+		}
+	}
+	return true
+}
+
+// kingbaseSignificantBitWidth is the shortest width that still represents the
+// payload (`0x00` -> 1, `0xaa` -> 8).
+func kingbaseSignificantBitWidth(payload []byte) int {
+	for index, char := range payload {
+		if char != 0 {
+			width := 0
+			for value := char; value != 0; value >>= 1 {
+				width++
+			}
+			return (len(payload)-index-1)*8 + width
+		}
+	}
+	return 1
 }
 
 func isTextBytes(value []byte) bool {
@@ -1991,7 +2189,7 @@ func isQuerySQL(sqlText string) bool {
 		keyword = terminal
 		next = terminalEnd
 	}
-	if keyword == "select" || keyword == "show" || keyword == "explain" || keyword == "values" || keyword == "table" {
+	if keyword == "select" || keyword == "show" || keyword == "explain" || keyword == "values" || keyword == "table" || keyword == "call" || keyword == "exec" || keyword == "execute" {
 		return true
 	}
 	return isDMLKeyword(keyword) && hasTopLevelSQLKeyword(sqlText, next, "returning")
