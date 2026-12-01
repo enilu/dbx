@@ -354,3 +354,16 @@ describe("Object Browser table charset sorting", () => {
     expect(rows.map((row) => row.id)).toEqual(["utf8-bin", "utf8-ci", "latin", "view"]);
   });
 });
+
+describe("Shanghai navigator data length sorting", () => {
+  it("sorts lengths numerically and keeps missing statistics last", () => {
+    const rows: ObjectBrowserRow[] = [
+      { id: "small", name: "small", displayName: "small", type: "TABLE", dataLength: 9 },
+      { id: "large", name: "large", displayName: "large", type: "TABLE", dataLength: 100 },
+      { id: "none", name: "none", displayName: "none", type: "TABLE" },
+    ];
+    expect(sortObjectBrowserRows(rows, "dataLength", "asc").map((row) => row.id)).toEqual(["small", "large", "none"]);
+    expect(sortObjectBrowserRows(rows, "dataLength", "desc").map((row) => row.id)).toEqual(["large", "small", "none"]);
+    expect(initialObjectBrowserSortDirection("dataLength")).toBe("desc");
+  });
+});

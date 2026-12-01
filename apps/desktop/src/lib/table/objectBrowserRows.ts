@@ -494,7 +494,7 @@ export function sortObjectBrowserRows(rows: ObjectBrowserRow[], key: ObjectBrows
 }
 
 export function initialObjectBrowserSortDirection(key: ObjectBrowserSortKey): ObjectBrowserSortDirection {
-  return key === "created_at" || key === "updated_at" || key === "estimatedRows" || key === "totalBytes" || key === "autoIncrement" ? "desc" : "asc";
+  return key === "created_at" || key === "updated_at" || key === "estimatedRows" || key === "totalBytes" || key === "dataLength" || key === "autoIncrement" ? "desc" : "asc";
 }
 
 export function formatObjectBrowserTimestamp(value: string | null | undefined): string {
@@ -532,7 +532,7 @@ export function formatObjectBrowserBytes(value: number | null | undefined): stri
 }
 
 function compareObjectBrowserValue(left: string | number | null | undefined, right: string | number | null | undefined, key: ObjectBrowserSortKey, direction: ObjectBrowserSortDirection): number {
-  if (key === "estimatedRows" || key === "totalBytes") {
+  if (key === "estimatedRows" || key === "totalBytes" || key === "dataLength") {
     return compareObjectBrowserNumber(left, right, direction);
   }
   const leftText = normalizeSortValue(left);
